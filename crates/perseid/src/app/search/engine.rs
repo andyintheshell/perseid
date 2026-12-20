@@ -3,7 +3,7 @@
 //! Everything here is independent of egui so the matching rules can be tested
 //! without a UI context. The window layout lives in [`super::view`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -490,7 +490,7 @@ pub(super) fn start_scan(
     matcher: SearchMatcher,
     options: SearchOptions,
     scope: BTreeSet<String>,
-    remaining: usize,
+    seen: HashSet<SearchKey>,
 ) -> Result<SearchJob, String> {
     let (tx, events) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -503,7 +503,7 @@ pub(super) fn start_scan(
                 &matcher,
                 options,
                 &scope,
-                remaining,
+                seen,
                 &tx,
                 &worker_cancel,
             );
@@ -517,13 +517,10 @@ fn run_scan(
     matcher: &SearchMatcher,
     options: SearchOptions,
     scope: &BTreeSet<String>,
-    limit: usize,
+    mut seen: HashSet<SearchKey>,
     tx: &Sender<SearchJobEvent>,
     cancel: &AtomicBool,
 ) {
-    let mut hits = 0usize;
-    let mut truncated = false;
-
     if options.proxy_history {
         let result = snapshot.scan_http(|item, scanned, total| {
             if cancel.load(Ordering::Relaxed) {
@@ -533,14 +530,7 @@ fn run_scan(
             if host_in_scope(options, scope, &item.request.host)
                 && matches_http(matcher, options, &item)
             {
-                if hits >= limit {
-                    truncated = true;
-                    return false;
-                }
-                if tx.send(SearchJobEvent::Hit(http_hit(&item))).is_err() {
-                    return false;
-                }
-                hits += 1;
+                return publish_hit(tx, &mut seen, http_hit(&item));
             }
             true
         });
@@ -548,7 +538,7 @@ fn run_scan(
         let _ = tx.send(SearchJobEvent::Finished(SearchSource::ProxyHttp));
     }
 
-    if options.websockets && !truncated && !cancel.load(Ordering::Relaxed) {
+    if options.websockets && seen.len() <= SEARCH_RESULT_LIMIT && !cancel.load(Ordering::Relaxed) {
         let result = snapshot.scan_ws(|item, scanned, total| {
             if cancel.load(Ordering::Relaxed) {
                 return false;
@@ -557,14 +547,7 @@ fn run_scan(
             if host_in_scope(options, scope, &item.connection.host)
                 && matches_ws(matcher, options, &item)
             {
-                if hits >= limit {
-                    truncated = true;
-                    return false;
-                }
-                if tx.send(SearchJobEvent::Hit(ws_hit(&item))).is_err() {
-                    return false;
-                }
-                hits += 1;
+                return publish_hit(tx, &mut seen, ws_hit(&item));
             }
             true
         });
@@ -572,10 +555,19 @@ fn run_scan(
         let _ = tx.send(SearchJobEvent::Finished(SearchSource::ProxyWebSocket));
     }
 
-    if truncated {
+    if seen.len() > SEARCH_RESULT_LIMIT {
         let _ = tx.send(SearchJobEvent::LimitReached);
     }
     let _ = tx.send(SearchJobEvent::Done);
+}
+
+/// Seeded with live matches, the set is shared across both stored sources.
+/// Remember one extra key to distinguish an exact fit from a truncated scan.
+fn publish_hit(tx: &Sender<SearchJobEvent>, seen: &mut HashSet<SearchKey>, hit: SearchHit) -> bool {
+    if !seen.insert(hit.key) {
+        return true;
+    }
+    seen.len() <= SEARCH_RESULT_LIMIT && tx.send(SearchJobEvent::Hit(hit)).is_ok()
 }
 
 fn progress(tx: &Sender<SearchJobEvent>, source: SearchSource, scanned: usize, total: usize) {
@@ -601,7 +593,8 @@ fn report_scan_result(
     }
 }
 
-/// Search the loaded HTTP snapshot synchronously.
+/// Search the loaded HTTP snapshot synchronously. Both loaded scans return
+/// up to one extra hit so the caller can detect actual truncation.
 ///
 /// This is the fallback when no project database is available, and it keeps
 /// the engine testable without opening a project.
@@ -616,7 +609,7 @@ pub(super) fn scan_loaded_http(
         if host_in_scope(options, scope, &item.request.host) && matches_http(matcher, options, item)
         {
             hits.push(http_hit(item));
-            if hits.len() >= SEARCH_RESULT_LIMIT {
+            if hits.len() > SEARCH_RESULT_LIMIT {
                 break;
             }
         }
@@ -636,7 +629,7 @@ pub(super) fn scan_loaded_ws(
             && matches_ws(matcher, options, item)
         {
             hits.push(ws_hit(item));
-            if hits.len() >= SEARCH_RESULT_LIMIT {
+            if hits.len() > SEARCH_RESULT_LIMIT {
                 break;
             }
         }
@@ -1028,6 +1021,26 @@ mod tests {
         assert_eq!(hit.host, "wss://socket.example.com");
         assert_eq!(hit.url, "wss://socket.example.com/socket");
         assert_eq!(hit.length, 12);
+    }
+
+    #[test]
+    fn loaded_websocket_scan_returns_only_one_overflow_match() {
+        let mut history = WebSocketHistory::new(SEARCH_RESULT_LIMIT + 2, 1024 * 1024);
+        history.load(
+            (1..=SEARCH_RESULT_LIMIT as u64 + 2)
+                .map(|id| WebSocketMessageItem {
+                    id,
+                    ..ws_item("socket.example.com", b"needle")
+                })
+                .collect(),
+        );
+        let hits = scan_loaded_ws(
+            &history,
+            &matcher("needle"),
+            SearchOptions::default(),
+            &no_scope(),
+        );
+        assert_eq!(hits.len(), SEARCH_RESULT_LIMIT + 1);
     }
 
     #[test]

@@ -403,9 +403,11 @@ The options follow Burp's search model:
 
 Stored HTTP and WebSocket history is scanned in a background worker, so the
 window stays responsive and reports progress while older rows are read. Up to
-10,000 results are kept; the status line says when the cap was reached. Results
-from the loaded history cache are shown first and deduplicated against the
-stored scan. Select a row to inspect its request or response below. The detail
+10,000 unique results are kept. Search shows matches from the loaded history
+cache first and counts each matching row only once across the cache and stored
+scan. The status line reports the cap only if more unique matches were omitted.
+
+Select a row to inspect its request or response below. The detail
 pane has **Pretty**, **Raw**, and **Hex** views and, for HTTP exchanges, the same
 Inspector/Notes rail as the history detail. Matches in the selected view are
 highlighted, and the detail header reports the match count. WebSocket rows show

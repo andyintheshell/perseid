@@ -572,7 +572,6 @@ impl SearchState {
             }
         }
 
-        let mut background = false;
         // Search the loaded caches first so a dynamic update sees the row that
         // just arrived, even if the project writer has not committed it yet.
         // The stored scan below fills in older rows and deduplicates by key.
@@ -591,19 +590,18 @@ impl SearchState {
 
         if let Some(snapshot) = &sources.snapshot
             && (self.options.proxy_history || self.options.websockets)
-            && self.results.len() < SEARCH_RESULT_LIMIT
+            && !self.limit_reached
         {
             match engine::start_scan(
                 snapshot.clone(),
                 matcher.clone(),
                 self.options,
                 scope.clone(),
-                SEARCH_RESULT_LIMIT.saturating_sub(self.results.len()),
+                self.keys.clone(),
             ) {
                 Ok(job) => {
                     self.job = Some(job);
                     self.running = true;
-                    background = true;
                 }
                 Err(error) => self.error = Some(error),
             }
@@ -613,9 +611,6 @@ impl SearchState {
         self.ran = true;
         self.sort_results();
         self.selected = self.results.first().map(|hit| hit.key);
-        if !background && self.results.len() >= SEARCH_RESULT_LIMIT {
-            self.limit_reached = true;
-        }
     }
 
     /// Drain background scan events. Called once per frame while the window is
@@ -1559,6 +1554,87 @@ mod tests {
                 },
             ])
         );
+    }
+
+    fn finish_scan(state: &mut SearchState) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while state.running && std::time::Instant::now() < deadline {
+            state.poll();
+            std::thread::yield_now();
+        }
+        assert!(!state.running);
+        assert_eq!(state.error, None);
+    }
+
+    #[test]
+    fn stored_scan_counts_only_new_http_and_websocket_keys() {
+        let project = ProjectHandle::temporary().unwrap();
+        seed_project_exchange(&project, 1, "example.test", b"");
+        seed_project_exchange(&project, 2, "example.test", b"");
+        let ws1 = seed_project_ws(&project, "wss://example.test/search", b"first");
+        let ws2 = seed_project_ws(&project, "wss://example.test/search", b"second");
+        let mut websocket_history = WebSocketHistory::new(10, 1024);
+        websocket_history.load(vec![project.get_ws(ws1).unwrap().unwrap()]);
+        let intruder = IntruderState::new();
+
+        // Each stored source begins with a live duplicate followed by a new
+        // match. HTTP and WebSocket IDs can coincide across sources.
+        for remaining in [3, 2, 1, 0] {
+            let mut history = empty_history();
+            let mut rows = vec![project.get_http(1).unwrap().unwrap()];
+            let filler = SEARCH_RESULT_LIMIT - remaining - 2;
+            rows.extend((0..filler).map(|i| history_item(3 + i as u64, "example.test")));
+            history.load(rows);
+            let mut sources = sources(&history, &websocket_history, &[], &intruder);
+            sources.snapshot = project.database_snapshot();
+            let mut state = search_state("/search");
+            state.run(&sources, &BTreeSet::new());
+            assert_eq!(state.results.len(), SEARCH_RESULT_LIMIT - remaining);
+            finish_scan(&mut state);
+            assert_eq!(
+                state.results.len(),
+                SEARCH_RESULT_LIMIT - remaining.saturating_sub(2)
+            );
+            assert_eq!(state.keys.len(), state.results.len());
+            assert_eq!(
+                state.keys.contains(&SearchKey {
+                    source: SearchSource::ProxyHttp,
+                    id: 2
+                }),
+                remaining >= 1
+            );
+            assert_eq!(
+                state.keys.contains(&SearchKey {
+                    source: SearchSource::ProxyWebSocket,
+                    id: ws2
+                }),
+                remaining >= 2
+            );
+            assert_eq!(state.limit_reached, remaining < 2);
+        }
+    }
+
+    #[test]
+    fn full_live_table_is_truncated_only_for_an_extra_unique_match() {
+        let project = ProjectHandle::temporary().unwrap();
+        seed_project_exchange(&project, 1, "example.test", b"");
+        let websocket_history = WebSocketHistory::new(10, 1024);
+        let intruder = IntruderState::new();
+        for count in [SEARCH_RESULT_LIMIT, SEARCH_RESULT_LIMIT + 1] {
+            let mut history = empty_history();
+            history.load(
+                (1..=count as u64)
+                    .map(|id| history_item(id, "example.test"))
+                    .collect(),
+            );
+            let mut sources = sources(&history, &websocket_history, &[], &intruder);
+            sources.snapshot = project.database_snapshot();
+            let mut state = search_state("/search");
+            state.run(&sources, &BTreeSet::new());
+            finish_scan(&mut state);
+            assert_eq!(state.results.len(), SEARCH_RESULT_LIMIT);
+            assert_eq!(state.limit_reached, count > SEARCH_RESULT_LIMIT);
+        }
     }
 
     #[test]
